@@ -1,74 +1,74 @@
+# models/din.py
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 class DIN(nn.Module):
-    def __init__(self, num_users, num_items, embed_dim, seq_len, hidden_units=[64, 32]):
+    def __init__(self, num_users, num_items, num_categories,
+                 emb_dim=32, max_seq_len=20, dropout=0.2):
         super().__init__()
-        self.seq_len = seq_len
-        
-        # Embeddings with proper padding handling
-        self.user_embedding = nn.Embedding(num_users + 1, embed_dim)
-        self.item_embedding = nn.Embedding(num_items + 1, embed_dim, padding_idx=0)
-        
-        # Attention network with enhanced architecture
-        self.attention = nn.Sequential(
-            nn.Linear(4 * embed_dim, 128),
-            nn.LayerNorm(128),
-            nn.GELU(),
-            nn.Linear(128, 1)
+        d = emb_dim
+        d2 = d // 2
+
+        # embeddings
+        self.user_emb = nn.Embedding(num_users, d)
+        self.item_emb = nn.Embedding(num_items, d2)
+        self.cate_emb = nn.Embedding(num_categories, d2)
+
+        # attention MLP: input is [q, k, q-k, q*k] of size 4*d
+        self.att_mlp = nn.Sequential(
+            nn.Linear(4 * d, 80),
+            nn.Sigmoid(),
+            nn.Dropout(dropout),
+            nn.Linear(80, 40),
+            nn.Sigmoid(),
+            nn.Dropout(dropout),
+            nn.Linear(40, 1)
         )
-        # Final MLP with residual connections
-        self.mlp = nn.Sequential(
-            nn.Linear(2 * embed_dim, hidden_units[0]),
-            nn.LayerNorm(hidden_units[0]),
-            nn.GELU(),
-            nn.Linear(hidden_units[0], hidden_units[1]),
-            nn.LayerNorm(hidden_units[1]),
-            nn.GELU(),
-            nn.Linear(hidden_units[1], 1)
+
+        # post-attention transform
+        self.hist_bn = nn.BatchNorm1d(d)
+        self.hist_fc = nn.Linear(d, d)
+        self.hist_drop = nn.Dropout(dropout)
+
+        # final DIN layers with dropout
+        self.deep = nn.Sequential(
+            nn.Linear(3 * d, 80),
+            nn.Sigmoid(),
+            nn.Dropout(dropout),
+            nn.Linear(80, 40),
+            nn.Sigmoid(),
+            nn.Dropout(dropout),
+            nn.Linear(40, 1)
         )
-        # Initialize embeddings
-        self._init_weights()
 
-    def _init_weights(self):
-        nn.init.xavier_normal_(self.user_embedding.weight)
-        nn.init.xavier_normal_(self.item_embedding.weight)
-        for layer in self.attention:
-            if isinstance(layer, nn.Linear):
-                nn.init.kaiming_normal_(layer.weight)
-        for layer in self.mlp:
-            if isinstance(layer, nn.Linear):
-                nn.init.kaiming_normal_(layer.weight)
+        self.max_seq_len = max_seq_len
 
-    def forward(self, user, hist, target):
-        # Create mask for padding items
-        mask = (hist != 0).float()  # [B, seq_len]
-        
-        # Embeddings
-        user_e = self.user_embedding(user)  # [B, D]
-        hist_e = self.item_embedding(hist)  # [B, seq_len, D]
-        target_e = self.item_embedding(target)  # [B, D]
-        
-        # Attention mechanism with masking
-        tgt_exp = target_e.unsqueeze(1).expand_as(hist_e)  # [B, seq_len, D]
-        att_input = torch.cat([
-            hist_e, 
-            tgt_exp,
-            hist_e - tgt_exp,
-            hist_e * tgt_exp
-        ], dim=-1)  # [B, seq_len, 4D]
-        
-        att_scores = self.attention(att_input).squeeze(-1)  # [B, seq_len]
-        att_scores = att_scores.masked_fill(mask == 0, -1e9)  # Mask padding
-        att_weights = F.softmax(att_scores, dim=1)  # [B, seq_len]
-        
-        # Weighted sum of history embeddings
-        agg_hist = (att_weights.unsqueeze(-1) * hist_e).sum(dim=1)  # [B, D]
-        
-        # Final prediction
-        combined = torch.cat([agg_hist, target_e], dim=-1)  # [B, 2D]
-        return self.mlp(combined).squeeze(-1)  # [B]
+    def attention(self, query, keys, lengths):
+        B, T, d = keys.size()
+        q = query.unsqueeze(1).expand(-1, T, -1)
+        att_in = torch.cat([q, keys, q - keys, q * keys], dim=-1)
+        att_out = self.att_mlp(att_in).squeeze(-1)
 
-    def apply_mask(self, tensor, mask):
-        return tensor * mask.unsqueeze(-1)
+        mask = torch.arange(T, device=lengths.device).unsqueeze(0) < lengths.unsqueeze(1)
+        att_out[~mask] = float('-inf')
+        att_score = F.softmax(att_out / (d ** 0.5), dim=1)
+        hist = torch.bmm(att_score.unsqueeze(1), keys).squeeze(1)
+        return hist
+
+    def forward(self, u, hist_seq, hist_len, item, cat):
+        u_emb = self.user_emb(u)
+        i_emb = torch.cat([self.item_emb(item), self.cate_emb(cat)], dim=1)
+
+        h_item = self.item_emb(hist_seq)
+        keys = torch.cat([h_item, torch.zeros_like(h_item)], dim=2) \
+               if h_item.size(2) != u_emb.size(1) else h_item
+
+        hist = self.attention(i_emb, keys, hist_len)
+        hist = self.hist_bn(hist)
+        hist = F.relu(self.hist_fc(hist))
+        hist = self.hist_drop(hist)
+
+        din_in = torch.cat([hist, i_emb, hist * i_emb], dim=1)
+        out    = self.deep(din_in).squeeze(1)
+        return out
